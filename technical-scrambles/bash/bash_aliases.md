@@ -1,4 +1,5 @@
-
+```bash
+[ ! -f ~/.bash_cdd ] && touch ~/.bash_cdd
 source ~/.bash_cdd
 
 # scd [cdd] path/to/cdd
@@ -99,18 +100,6 @@ alias souv='source .venv/bin/activate'
 
 alias python='python3'
 
-
-# function pssu() {
-#     username=jimmyyeh  # Username as the first argument
-#     port=52698      # Port number as the second argument (optional, defaults to 52698)
-#     pids=$(ps -u "$username" | grep sshd | awk '{print $1}')
-#     for pid in $pids; do
-#     lsof -i :"$port" -p "$pid" > /dev/null 2>&1
-#     if [ $? -eq 0 ]; then
-#       echo "PID $pid is using port $port"
-#     fi
-#     done
-# }
 # alias pssu='ps -u jimmyyeh |grep sshd'
 
 function pssu() {
@@ -140,7 +129,7 @@ function pssu() {
     echo "Will KILL: $old_pids"
 
     # confirm
-    read -r -n1 -p "Proceed? [Enter/any key=yes, n=abort] " ans
+    read -r -n1 -p "Proceed? [Enter/any_key=yes, n=abort] " ans
     echo
     if [ "$ans" = "n" ] || [ "$ans" = "N" ]; then
         echo "Aborted."
@@ -186,9 +175,125 @@ function gg(){
 
 LS_COLORS=$LS_COLORS:'di=36:*.py=0;37:' ; export LS_COLORS
 
-function parse_git_branch() {
-    git branch 2>/dev/null | sed -n -e 's/^\* \(.*\)/ [\1]/p'
+
+# ################ GIT FUNCTIONS ################################################
+# function parse_git_branch() {
+#     git branch 2>/dev/null | sed -n -e 's/^\* \(.*\)/ [\1]/p'
+# }
+
+# --- helpers ---------------------------------------------------------------
+# ---------- tiny helpers: zero-git, zero-block --------------------------------
+_git_find_gitdir() {  # find .git dir without calling `git`
+  local d="$PWD"
+  while [[ "$d" != "/" ]]; do
+    if [[ -d "$d/.git" ]]; then
+      printf '%s/.git\n' "$d"; return 0
+    elif [[ -f "$d/.git" ]]; then
+      # submodules/worktrees: .git is a file: "gitdir: <path>"
+      local p; p=$(sed -n 's/^gitdir: //p' "$d/.git")
+      [[ -n "$p" ]] && printf '%s\n' "$(cd "$d" && cd "$p" 2>/dev/null && pwd -P)" && return 0
+    fi
+    d=${d%/*}
+  done
+  return 1
 }
+
+_git_head_branch_fast() {  # read branch or short sha from HEAD (no `git`)
+  local gitdir="$1" head; [[ -r "$gitdir/HEAD" ]] || return 1
+  read -r head < "$gitdir/HEAD"
+  if [[ "$head" == ref:\ * ]]; then
+    printf '%s\n' "${head##*/}"
+  else
+    printf '%.7s\n' "$head"
+  fi
+}
+
+# ---------- async updater: fetch + recompute ahead/behind -> cache ------------
+_git_prompt_refresh_async() {
+  local gitdir; gitdir=$(_git_find_gitdir) || return
+  local worktree="${gitdir%/.git}"
+  local lock="$gitdir/.prompt_fetch.lock"
+  [[ -d "$lock" ]] && return
+  mkdir "$lock" 2>/dev/null || return
+
+  # fully detach so prompt never waits; also protects against pile-ups
+  nohup bash -c '
+    git -C "$0" fetch --quiet --no-tags --prune >/dev/null 2>&1
+
+    # compute status (okay to use git here; we are async)
+    branch=$(git -C "$0" symbolic-ref --short -q HEAD 2>/dev/null || git -C "$0" rev-parse --short HEAD)
+    upstream=$(git -C "$0" rev-parse --abbrev-ref --symbolic-full-name @{upstream} 2>/dev/null || true)
+    ahead=0; behind=0
+    if [[ -n "$upstream" ]]; then
+      ahead=$(git -C "$0" rev-list --count "${upstream}..HEAD" 2>/dev/null || echo 0)
+      behind=$(git -C "$0" rev-list --count "HEAD..${upstream}" 2>/dev/null || echo 0)
+    fi
+
+    dirty=0
+    git -C "$0" status --porcelain --ignore-submodules=dirty | grep -q . && dirty=1
+
+    color="GRY"; [[ $behind -gt 0 ]] && color="RED"
+    if [[ $behind -eq 0 && ( $dirty -gt 0 || $ahead -gt 0 ) ]]; then color="ORG"; fi
+
+    printf "%s|%s\n" "$branch" "$color" > "$1/.prompt_cache"
+    rmdir "$1/.prompt_fetch.lock" 2>/dev/null || true
+  ' "$worktree" "$gitdir" >/dev/null 2>&1 & disown
+}
+
+# ---------- instant prompt: read cache + print, then kick async ---------------
+# RED = behind (pull); ORG = dirty or ahead (commit/push); GRY = clean
+parse_git_branch() {
+  local gitdir; gitdir=$(_git_find_gitdir) || return
+
+  # 1) print immediately from cache/HEAD (no git calls)
+  local branch token
+  if [[ -r "$gitdir/.prompt_cache" ]]; then
+    IFS='|' read -r branch token < "$gitdir/.prompt_cache"
+  fi
+  [[ -z "$branch" ]] && branch=$(_git_head_branch_fast "$gitdir") || true
+  [[ -z "$token"  ]] && token="GRY"
+
+  # readline-safe colors
+  local C_RED=$'\001\033[31m\002' C_ORG=$'\001\033[38;5;208m\002' C_GRY=$'\001\033[90m\002' C_RST=$'\001\033[0m\002'
+  local C="$C_GRY"; [[ "$token" == "RED" ]] && C="$C_RED"; [[ "$token" == "ORG" ]] && C="$C_ORG"
+  printf "%s[%s]%s" "$C" "$branch" "$C_RST"
+
+  # 2) fire-and-forget refresh AFTER printing (never blocks PS1)
+  _git_prompt_refresh_async
+}
+
+# --- sync cache refresh (no fetch; pull already updated refs) ---------------
+_git_prompt_refresh_now() {
+  local gitdir; gitdir=$(_git_find_gitdir) || return
+  local wt="${gitdir%/.git}"
+
+  local branch upstream ahead=0 behind=0 dirty=0
+  branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null || git -C "$wt" rev-parse --short HEAD)
+  upstream=$(git -C "$wt" rev-parse --abbrev-ref --symbolic-full-name @{upstream} 2>/dev/null || true)
+  if [[ -n "$upstream" ]]; then
+    ahead=$(git -C "$wt" rev-list --count "${upstream}..HEAD" 2>/dev/null || echo 0)
+    behind=$(git -C "$wt" rev-list --count "HEAD..${upstream}" 2>/dev/null || echo 0)
+  fi
+  git -C "$wt" status --porcelain --ignore-submodules=dirty | grep -q . && dirty=1
+
+  local color="GRY"
+  [[ $behind -gt 0 ]] && color="RED"
+  if [[ $behind -eq 0 && ( $dirty -gt 0 || $ahead -gt 0 ) ]]; then color="ORG"; fi
+
+  printf "%s|%s\n" "$branch" "$color" > "$gitdir/.prompt_cache"
+}
+
+# --- wrap `git pull` to refresh cache synchronously -------------------------
+git() {
+  if [[ "$1" == "pull" ]]; then
+    command git pull "${@:2}"   # do the real pull (blocking)
+    _git_prompt_refresh_now 2>/dev/null
+    return
+  fi
+  command git "$@"
+}
+# ################ GIT FUNCTIONS ################################################
+
 function file_count(){
     ls -1A | wc -l
 }
@@ -200,7 +305,7 @@ function cd {
                 DIR=$HOME;
     fi;
     builtin cd "${DIR}" &&\
-    export PS1="\[\033[31m\]\u\[\033[90m\] at \[\033[32m\]\h \[\033[90m\]in \[\033[33m\]\w\[\033[1;90m\]\$(parse_git_branch)\[\033[00m\] $ "
+    export PS1="\[\033[31m\]\u\[\033[90m\] at \[\033[32m\]\h \[\033[90m\]in \[\033[33m\]\w \$(parse_git_branch)\[\033[0m\] $ "
     if [ $(file_count) -gt 30 ]; then
         ls -b | head -30 | xargs ls -F --color=auto
         echo -e "\e[90m......total $(file_count) files/directories \e[0m" 
@@ -240,3 +345,4 @@ function domerge(){
 }
 
 export PATH=/usr/local/cuda-11.8/bin${PATH:+:${PATH}}
+```
