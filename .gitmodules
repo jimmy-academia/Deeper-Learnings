@@ -1,0 +1,3 @@
+[submodule "best_practice/CODE_INIT"]
+	path = best_practice/CODE_INIT
+	url = ../codembarkation.git
