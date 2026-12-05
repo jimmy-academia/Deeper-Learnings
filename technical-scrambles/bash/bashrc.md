@@ -11,10 +11,7 @@ esac
 
 if [[ -n $SSH_CONNECTION ]] ; then
     echo "logged in remotely"
-    export DISPLAY=localhost:10
     alias subl='rsub'
-else
-    export DISPLAY=:1.0
 fi
 
 # don't put duplicate lines or lines starting with space in the history.
@@ -121,10 +118,20 @@ if ! shopt -oq posix; then
   fi
 fi
 
-hello
-# source "/home/jimmyyeh/.rye/env"
-# rye self uninstall
+if [[ -n "$BASH_START_IN_WORKSPACE" ]] && type hello >/dev/null 2>&1 && type cdd >/dev/null 2>&1; then
+    hello
+fi
 
-. "$HOME/.local/bin/env"
+[[ -r "$HOME/.local/bin/env" ]] && . "$HOME/.local/bin/env"
+export HF_HUB_ENABLE_HF_TRANSFER=1
+export COLORTERM=truecolor
 
+# >>> Codex installer >>>
+export PATH="$HOME/.local/bin:$PATH"
+# <<< Codex installer <<<
+
+# Export an optional cache location already configured by the host.
+if [[ -n "$UV_CACHE_DIR" ]]; then
+    export UV_CACHE_DIR
+fi
 ```
